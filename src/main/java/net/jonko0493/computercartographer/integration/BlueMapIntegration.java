@@ -8,38 +8,87 @@ import de.bluecolored.bluemap.api.markers.*;
 import de.bluecolored.bluemap.api.math.Color;
 import de.bluecolored.bluemap.api.math.Line;
 import de.bluecolored.bluemap.api.math.Shape;
+import de.bluecolored.bluemap.api.BlueMapWorld;
 import net.jonko0493.computercartographer.ComputerCartographer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.storage.LevelResource;
 import org.apache.commons.io.FilenameUtils;
 
 import java.io.OutputStream;
 import java.net.URL;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Optional;
 
 public class BlueMapIntegration implements IMapIntegration {
     private final String name = "bluemap";
-    private BlueMapAPI api;
-    private BlueMapMap currentMap;
+    private String currentMapId;
+    private Object preferredLevel;
     private boolean enabled = false;
 
     private static Color convertFromAwt(java.awt.Color color) {
         return new Color(color.getRed(), color.getGreen(), color.getBlue(), color.getAlpha() / 255.0f);
     }
 
+    /** The live BlueMap API, fetched on every call so it is never stale after a reload or world change. */
+    private BlueMapAPI api() {
+        return BlueMapAPI.getInstance().orElse(null);
+    }
+
+    /** Resolves the current map by id from the live API, choosing a default if it is unset or gone. */
+    private BlueMapMap currentMap() {
+        BlueMapAPI api = api();
+        if (api == null) {
+            return null;
+        }
+        if (currentMapId != null) {
+            Optional<BlueMapMap> map = api.getMap(currentMapId);
+            if (map.isPresent()) {
+                return map.get();
+            }
+        }
+        BlueMapMap fallback = defaultMap(api);
+        currentMapId = fallback == null ? null : fallback.getId();
+        return fallback;
+    }
+
+    private BlueMapMap defaultMap(BlueMapAPI api) {
+        BlueMapMap own = mapForLevel(api, preferredLevel);
+        if (own != null) {
+            return own;
+        }
+        return api.getMaps().stream().findFirst().orElse(null);
+    }
+
+    private static BlueMapMap mapForLevel(BlueMapAPI api, Object level) {
+        if (level == null) {
+            return null;
+        }
+        try {
+            Optional<BlueMapWorld> world = api.getWorld(level);
+            if (world.isEmpty() && level instanceof ServerLevel serverLevel) {
+                Path dimensionFolder = DimensionType.getStorageFolder(serverLevel.dimension(),
+                        serverLevel.getServer().getWorldPath(LevelResource.ROOT)).toAbsolutePath().normalize();
+                world = api.getWorlds().stream()
+                        .filter(w -> w.getSaveFolder().toAbsolutePath().normalize().equals(dimensionFolder))
+                        .findFirst();
+            }
+            return world.flatMap(w -> w.getMaps().stream().findFirst()).orElse(null);
+        } catch (Exception e) {
+            ComputerCartographer.logException(e);
+            return null;
+        }
+    }
+
     @Override
     public boolean init() {
         try {
-            BlueMapAPI.getInstance().ifPresent(api -> {
-                this.api = api;
-                api.getMap("overworld").ifPresent(map -> currentMap = map);
-                if (currentMap == null) {
-                    api.getMaps().stream().findFirst().ifPresent(map -> currentMap = map);
-                }
-                enabled = true;
-                if (currentMap == null) {
-                    ComputerCartographer.logWarning("No BlueMap maps found! Disabling BlueMap integration");
-                    enabled = false;
-                }
-            });
+            BlueMapAPI api = api();
+            enabled = api != null && !api.getMaps().isEmpty();
+            if (api != null && !enabled) {
+                ComputerCartographer.logWarning("No BlueMap maps found! Disabling BlueMap integration");
+            }
         } catch (NoClassDefFoundError | IllegalStateException ignore) {
             ComputerCartographer.log("BlueMap is not loaded.");
             enabled = false;
@@ -53,10 +102,18 @@ public class BlueMapIntegration implements IMapIntegration {
     }
 
     @Override
+    public void setPreferredLevel(Object level) {
+        this.preferredLevel = level;
+    }
+
+    @Override
     public String[] getAvailableMaps() {
         if (enabled) {
             try {
-                return api.getMaps().stream().map(BlueMapMap::getName).toArray(String[]::new);
+                BlueMapAPI api = api();
+                if (api != null) {
+                    return api.getMaps().stream().map(BlueMapMap::getId).toArray(String[]::new);
+                }
             } catch (Exception e) {
                 ComputerCartographer.logException(e);
             }
@@ -68,7 +125,22 @@ public class BlueMapIntegration implements IMapIntegration {
     public String getCurrentMap() {
         if (enabled) {
             try {
-                return currentMap.getId();
+                BlueMapMap map = currentMap();
+                return map == null ? null : map.getId();
+            } catch (Exception e) {
+                ComputerCartographer.logException(e);
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public String getActiveMap(Object level) {
+        if (enabled) {
+            try {
+                BlueMapAPI api = api();
+                BlueMapMap map = api == null ? null : mapForLevel(api, level);
+                return map == null ? null : map.getId();
             } catch (Exception e) {
                 ComputerCartographer.logException(e);
             }
@@ -78,10 +150,24 @@ public class BlueMapIntegration implements IMapIntegration {
 
     @Override
     public boolean setCurrentMap(String world) {
-        if (enabled) {
+        if (enabled && world != null) {
             try {
-                api.getMap(world.toLowerCase()).ifPresent(map -> currentMap = map);
-                return currentMap.getId().equalsIgnoreCase(world);
+                BlueMapAPI api = api();
+                if (api == null) {
+                    return false;
+                }
+                // Accept an id first, then fall back to a case-insensitive id or display name match.
+                BlueMapMap match = api.getMap(world).orElse(null);
+                if (match == null) {
+                    match = api.getMaps().stream()
+                            .filter(m -> m.getId().equalsIgnoreCase(world) || world.equalsIgnoreCase(m.getName()))
+                            .findFirst().orElse(null);
+                }
+                if (match == null) {
+                    return false;
+                }
+                currentMapId = match.getId();
+                return true;
             } catch (Exception e) {
                 ComputerCartographer.logException(e);
             }
@@ -94,8 +180,8 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 setName = "cc_" + setName;
-                currentMap.getMarkerSets().put(setName, new MarkerSet(label, true, false));
-                return currentMap.getMarkerSets().containsKey(setName);
+                currentMap().getMarkerSets().put(setName, new MarkerSet(label, true, false));
+                return currentMap().getMarkerSets().containsKey(setName);
             } catch (Exception e) {
                 ComputerCartographer.logException(e);
             }
@@ -108,8 +194,8 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 setName = "cc_" + setName;
-                currentMap.getMarkerSets().remove(setName);
-                return !currentMap.getMarkerSets().containsKey(setName);
+                currentMap().getMarkerSets().remove(setName);
+                return !currentMap().getMarkerSets().containsKey(setName);
             } catch (Exception e) {
                 ComputerCartographer.logException(e);
             }
@@ -121,7 +207,7 @@ public class BlueMapIntegration implements IMapIntegration {
     public String[] getMarkerSets() {
         if (enabled) {
             try {
-                return currentMap.getMarkerSets().keySet().stream()
+                return currentMap().getMarkerSets().keySet().stream()
                         .filter(s -> s.startsWith("cc_"))
                         .map(s -> s.substring(3))
                         .toArray(String[]::new);
@@ -137,9 +223,9 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 setName = "cc_" + setName;
-                if (currentMap.getMarkerSets().containsKey(setName)) {
-                    currentMap.getMarkerSets().get(setName).getMarkers().clear();
-                    return currentMap.getMarkerSets().get(setName).getMarkers().isEmpty();
+                if (currentMap().getMarkerSets().containsKey(setName)) {
+                    currentMap().getMarkerSets().get(setName).getMarkers().clear();
+                    return currentMap().getMarkerSets().get(setName).getMarkers().isEmpty();
                 } else {
                     ComputerCartographer.logWarning("Attempted to clear markers from non-existent set '" + setName + "'");
                 }
@@ -155,21 +241,21 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 markerSet = "cc_" + markerSet;
-                if (currentMap.getMarkerSets().containsKey(markerSet)) {
+                if (currentMap().getMarkerSets().containsKey(markerSet)) {
                     String realIcon = "";
                     if (icon.startsWith("http")) {
                         try {
                             URL url = new URL(icon);
                             String iconFileName = "cc_" + FilenameUtils.removeExtension(FilenameUtils.getBaseName(url.getFile().toLowerCase())) + ".png";
-                            if (currentMap.getAssetStorage().assetExists(iconFileName)) {
-                                realIcon = currentMap.getAssetStorage().getAssetUrl(iconFileName);
+                            if (currentMap().getAssetStorage().assetExists(iconFileName)) {
+                                realIcon = currentMap().getAssetStorage().getAssetUrl(iconFileName);
                             } else {
-                                try (OutputStream out = currentMap.getAssetStorage().writeAsset(iconFileName)) {
+                                try (OutputStream out = currentMap().getAssetStorage().writeAsset(iconFileName)) {
                                     if (!IntegrationHelper.downloadAndResizeIcon(url, out)) {
                                         ComputerCartographer.logWarning(("Failed to download icon for POI marker!"));
                                         return false;
                                     }
-                                    realIcon = currentMap.getAssetStorage().getAssetUrl(iconFileName);
+                                    realIcon = currentMap().getAssetStorage().getAssetUrl(iconFileName);
                                 } catch (Exception e) {
                                     ComputerCartographer.logException(e);
                                     return false;
@@ -182,8 +268,8 @@ public class BlueMapIntegration implements IMapIntegration {
                     }
                     else {
                         String iconName = "cc_" + icon.toLowerCase() + ".png";
-                        if (currentMap.getAssetStorage().assetExists(iconName)) {
-                            realIcon = currentMap.getAssetStorage().getAssetUrl(iconName);
+                        if (currentMap().getAssetStorage().assetExists(iconName)) {
+                            realIcon = currentMap().getAssetStorage().getAssetUrl(iconName);
                         } else {
                             ComputerCartographer.logWarning("Attempted to use icon " + icon + " which does not exist.");
                         }
@@ -199,7 +285,7 @@ public class BlueMapIntegration implements IMapIntegration {
                             .detail(detail)
                             .position(x, y, z)
                             .build();
-                    currentMap.getMarkerSets().get(markerSet).put(id, marker);
+                    currentMap().getMarkerSets().get(markerSet).put(id, marker);
                     return true;
                 } else {
                     ComputerCartographer.logWarning("Attempted to add POI marker to non-existent set '" + markerSet + "'");
@@ -216,7 +302,7 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 markerSet = "cc_" + markerSet;
-                if (currentMap.getMarkerSets().containsKey(markerSet)) {
+                if (currentMap().getMarkerSets().containsKey(markerSet)) {
                     Line.Builder lineBuilder = Line.builder();
                     for (org.joml.Vector3d point : points) {
                         lineBuilder.addPoint(new Vector3d(point.x, point.y, point.z));
@@ -230,7 +316,7 @@ public class BlueMapIntegration implements IMapIntegration {
                             .lineWidth(width)
                             .depthTestEnabled(false)
                             .build();
-                    currentMap.getMarkerSets().get(markerSet).put(id, lineMarker);
+                    currentMap().getMarkerSets().get(markerSet).put(id, lineMarker);
                     return true;
                 } else {
                     ComputerCartographer.logWarning("Attempted to remove marker from non-existent set '" + markerSet + "'");
@@ -247,7 +333,7 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 markerSet = "cc_" + markerSet;
-                if (currentMap.getMarkerSets().containsKey(markerSet)) {
+                if (currentMap().getMarkerSets().containsKey(markerSet)) {
                     Shape circle = Shape.createCircle(x, z, radius, (int)Math.max(10, Math.min(100, radius)));
                     ShapeMarker circleMarker = ShapeMarker.builder()
                             .shape(circle, (float)y)
@@ -259,7 +345,7 @@ public class BlueMapIntegration implements IMapIntegration {
                             .lineWidth(lineWidth)
                             .depthTestEnabled(false)
                             .build();
-                    currentMap.getMarkerSets().get(markerSet).put(id, circleMarker);
+                    currentMap().getMarkerSets().get(markerSet).put(id, circleMarker);
                     return true;
                 } else {
                     ComputerCartographer.logWarning("Attempted to add circle marker to non-existent set '" + markerSet + "'");
@@ -276,7 +362,7 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 markerSet = "cc_" + markerSet;
-                if (currentMap.getMarkerSets().containsKey(markerSet)) {
+                if (currentMap().getMarkerSets().containsKey(markerSet)) {
                     Shape rectangle = Shape.createRect(x1, z1, x2, z2);
                     ShapeMarker rectangleMarker = ShapeMarker.builder()
                             .shape(rectangle, 63)
@@ -288,7 +374,7 @@ public class BlueMapIntegration implements IMapIntegration {
                             .lineWidth(lineWidth)
                             .depthTestEnabled(false)
                             .build();
-                    currentMap.getMarkerSets().get(markerSet).put(id, rectangleMarker);
+                    currentMap().getMarkerSets().get(markerSet).put(id, rectangleMarker);
                     return true;
                 } else {
                     ComputerCartographer.logWarning("Attempted to add rectangle marker to non-existent set '" + markerSet + "'");
@@ -305,7 +391,7 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 markerSet = "cc_" + markerSet;
-                if (currentMap.getMarkerSets().containsKey(markerSet)) {
+                if (currentMap().getMarkerSets().containsKey(markerSet)) {
                     Shape.Builder shapeBuilder = Shape.builder();
                     for (org.joml.Vector3d point : points) {
                         shapeBuilder.addPoint(new Vector2d(point.x, point.z));
@@ -324,7 +410,7 @@ public class BlueMapIntegration implements IMapIntegration {
                                 .lineWidth(lineWidth)
                                 .depthTestEnabled(false)
                                 .build();
-                        currentMap.getMarkerSets().get(markerSet).put(id, shapeMarker);
+                        currentMap().getMarkerSets().get(markerSet).put(id, shapeMarker);
                         return true;
                     } else {
                         ExtrudeMarker extrudeMarker = ExtrudeMarker.builder()
@@ -339,7 +425,7 @@ public class BlueMapIntegration implements IMapIntegration {
                                 .lineWidth(lineWidth)
                                 .depthTestEnabled(false)
                                 .build();
-                        currentMap.getMarkerSets().get(markerSet).put(id, extrudeMarker);
+                        currentMap().getMarkerSets().get(markerSet).put(id, extrudeMarker);
                         return true;
                     }
                 } else {
@@ -357,7 +443,7 @@ public class BlueMapIntegration implements IMapIntegration {
         if (enabled) {
             try {
                 markerSet = "cc_" + markerSet;
-                return currentMap.getMarkerSets().get(markerSet).remove(id) != null;
+                return currentMap().getMarkerSets().get(markerSet).remove(id) != null;
             } catch (Exception e) {
                 ComputerCartographer.logException(e);
             }

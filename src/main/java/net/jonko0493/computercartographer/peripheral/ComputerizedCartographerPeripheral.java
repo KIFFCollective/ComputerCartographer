@@ -2,6 +2,7 @@ package net.jonko0493.computercartographer.peripheral;
 
 import dan200.computercraft.api.lua.IArguments;
 import dan200.computercraft.api.lua.LuaFunction;
+import dan200.computercraft.api.lua.MethodResult;
 import dan200.computercraft.api.peripheral.IComputerAccess;
 import dan200.computercraft.api.peripheral.IPeripheral;
 import net.jonko0493.computercartographer.ComputerCartographer;
@@ -35,6 +36,12 @@ public class ComputerizedCartographerPeripheral implements IPeripheral {
         return this == other;
     }
 
+    private void hintLevel() {
+        if (currentIntegration != null && blockEntity.getLevel() != null) {
+            currentIntegration.setPreferredLevel(blockEntity.getLevel());
+        }
+    }
+
     @Override
     public void attach(IComputerAccess computer) {
         // If there is only one integration available, we should default to using it
@@ -44,6 +51,7 @@ public class ComputerizedCartographerPeripheral implements IPeripheral {
         if (ComputerCartographer.integrations.size() == 1) {
             currentIntegration = ComputerCartographer.integrations.get(0);
         }
+        hintLevel();
     }
 
     @LuaFunction
@@ -80,8 +88,9 @@ public class ComputerizedCartographerPeripheral implements IPeripheral {
                         currentWorld = currentIntegration.getCurrentMap();
                     }
                     currentIntegration = integration;
+                    hintLevel();
                     success.set(true);
-                    if (!currentWorld.isEmpty()) {
+                    if (currentWorld != null && !currentWorld.isEmpty()) {
                         integration.setCurrentMap(currentWorld);
                     }
                 });
@@ -101,7 +110,26 @@ public class ComputerizedCartographerPeripheral implements IPeripheral {
         if (currentIntegration == null) {
             return null;
         }
+        hintLevel();
         return currentIntegration.getCurrentMap();
+    }
+
+    /**
+     * Read only: id of the map for the world and dimension this block is in. Does not change the current map.
+     */
+    @LuaFunction
+    public final MethodResult getActiveMap() {
+        if (currentIntegration == null) {
+            return MethodResult.of(new Object[]{null, "No map integration is selected"});
+        }
+        if (blockEntity.getLevel() == null) {
+            return MethodResult.of(new Object[]{null, "This block is not in a world"});
+        }
+        String id = currentIntegration.getActiveMap(blockEntity.getLevel());
+        if (id == null) {
+            return MethodResult.of(new Object[]{null, "No " + currentIntegration.getName() + " map exists for this world and dimension"});
+        }
+        return MethodResult.of(id);
     }
 
     @LuaFunction

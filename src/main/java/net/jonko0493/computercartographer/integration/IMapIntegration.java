@@ -10,6 +10,10 @@ public interface IMapIntegration {
     String getName();
     String[] getAvailableMaps();
     String getCurrentMap();
+    /** Id of the map for the given level (a ServerLevel), or null if none. Read only. */
+    String getActiveMap(Object level);
+    /** Hint used to choose a default map: prefer the map of this level. */
+    default void setPreferredLevel(Object level) {}
     boolean setCurrentMap(String world);
     boolean addMarkerSet(String setName, String label);
     boolean removeMarkerSet(String setName);
